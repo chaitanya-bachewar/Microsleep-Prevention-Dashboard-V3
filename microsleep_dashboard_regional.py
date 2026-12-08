@@ -64,7 +64,7 @@ CLAHE_CLIP_LIMIT = 1.8
 # a stalled Python process. The existing 0/1 sketch also accepts these messages.
 ARDUINO_HEARTBEAT_SECONDS = 0.50
 
-WINDOW_NAME = "Microsleep Prevention Dashboard | Q = Quit, C = Calibrate"
+WINDOW_NAME = "Microsleep Prevention Dashboard | Dark Blue UI | C = Calibrate | Q = Quit"
 
 
 # MediaPipe Face Mesh eye landmarks (six points per eye).
@@ -227,6 +227,259 @@ def calibrate_thresholds(
     return left_threshold, right_threshold, True
 
 
+
+
+# --------------------------- DARK BLUE DASHBOARD UI ------------------------ #
+
+UI_WIDTH = 1280
+UI_HEIGHT = 720
+
+# OpenCV uses BGR colour order.
+UI_BG = (34, 24, 16)             # Deep navy background (#101822 RGB)
+UI_PANEL = (52, 35, 25)          # Main panels (#192334 RGB)
+UI_CARD = (68, 47, 33)           # Metric cards (#212F44 RGB)
+UI_BORDER = (119, 83, 61)        # Subtle blue border
+UI_BLUE = (239, 125, 47)         # Bright blue accent
+UI_CYAN = (255, 202, 94)         # Cyan-blue highlight
+UI_TEXT = (252, 246, 242)        # Main text
+UI_MUTED = (205, 178, 160)       # Secondary text
+UI_GREEN = (148, 210, 112)       # Normal state
+UI_AMBER = (45, 185, 255)        # Warning state
+UI_RED = (86, 86, 255)           # Alert state
+
+
+def ui_text(
+    image: np.ndarray,
+    text: str,
+    x: int,
+    y: int,
+    color: tuple[int, int, int] = UI_TEXT,
+    scale: float = 0.55,
+    thickness: int = 1,
+    max_width: Optional[int] = None,
+) -> None:
+    """Draw anti-aliased text, shrinking it when a panel has limited width."""
+    scale_value = scale
+    if max_width is not None:
+        while scale_value > 0.34:
+            size = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX,
+                                   scale_value, thickness)[0]
+            if size[0] <= max_width:
+                break
+            scale_value -= 0.025
+    cv2.putText(
+        image, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX,
+        scale_value, color, thickness, cv2.LINE_AA
+    )
+
+
+def ui_panel(
+    image: np.ndarray,
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+    fill: tuple[int, int, int] = UI_PANEL,
+    border: tuple[int, int, int] = UI_BORDER,
+) -> None:
+    cv2.rectangle(image, (x, y), (x + width, y + height), fill, -1)
+    cv2.rectangle(image, (x, y), (x + width, y + height), border, 1)
+
+
+def ui_metric_card(
+    image: np.ndarray,
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+    label: str,
+    value: str,
+    sublabel: str,
+    accent: tuple[int, int, int] = UI_CYAN,
+) -> None:
+    ui_panel(image, x, y, width, height, UI_CARD)
+    cv2.rectangle(image, (x, y), (x + 4, y + height), accent, -1)
+    ui_text(image, label, x + 15, y + 25, UI_MUTED, 0.39, 1, width - 28)
+    ui_text(image, value, x + 15, y + 65, UI_TEXT, 0.92, 2, width - 28)
+    ui_text(image, sublabel, x + 15, y + height - 12, UI_MUTED, 0.34, 1, width - 28)
+
+
+def status_palette(status: str) -> tuple[tuple[int, int, int], str]:
+    if status == "DROWSINESS ALERT":
+        return UI_RED, "DROWSINESS ALERT"
+    if status == "NORMAL - EYES OPEN":
+        return UI_GREEN, "NORMAL"
+    if status == "EYES CLOSED - CHECKING":
+        return UI_AMBER, "CLOSURE CHECK"
+    if status == "CALIBRATING - KEEP EYES OPEN":
+        return UI_BLUE, "CALIBRATING"
+    if status == "FACE NOT DETECTED":
+        return UI_AMBER, "FACE NOT DETECTED"
+    if status == "MOVE CLOSER - FACE TOO SMALL":
+        return UI_AMBER, "MOVE CLOSER"
+    return UI_AMBER, "CHECK CAMERA"
+
+
+def status_hint(status: str) -> str:
+    hints = {
+        "NORMAL - EYES OPEN": "Eye signals are within the normal monitoring range.",
+        "EYES CLOSED - CHECKING": "Monitoring the duration of eye closure.",
+        "DROWSINESS ALERT": "Closure threshold reached. Hardware alert is active.",
+        "FACE NOT DETECTED": "Move into the camera view and face the webcam.",
+        "MOVE CLOSER - FACE TOO SMALL": "Move closer until your face is clearly visible.",
+        "CHECK CAMERA VIEW / EYE VISIBILITY": "Adjust your face position and camera angle.",
+        "EYE SIGNAL UNCERTAIN": "Eye measurements do not agree. Check visibility.",
+        "EYE LANDMARKS UNCERTAIN": "Landmarks are unclear. Improve lighting or positioning.",
+        "CALIBRATING - KEEP EYES OPEN": "Look straight at the camera with both eyes open.",
+    }
+    return hints.get(status, "Monitoring the camera feed.")
+
+
+def fit_camera_frame(frame: np.ndarray, target_width: int, target_height: int) -> np.ndarray:
+    """Fit the camera image into a fixed preview area without stretching it."""
+    preview = np.zeros((target_height, target_width, 3), dtype=np.uint8)
+    fh, fw = frame.shape[:2]
+    if fw <= 0 or fh <= 0:
+        return preview
+
+    scale = min(target_width / fw, target_height / fh)
+    resized_width = max(1, int(fw * scale))
+    resized_height = max(1, int(fh * scale))
+    resized = cv2.resize(frame, (resized_width, resized_height), interpolation=cv2.INTER_AREA)
+    x_offset = (target_width - resized_width) // 2
+    y_offset = (target_height - resized_height) // 2
+    preview[y_offset:y_offset + resized_height, x_offset:x_offset + resized_width] = resized
+    return preview
+
+
+def render_dashboard(
+    camera_frame: np.ndarray,
+    status: str,
+    left_ear: Optional[float],
+    right_ear: Optional[float],
+    closed_duration: float,
+    arduino_connected: bool,
+    camera_fps: float,
+    camera_resolution: tuple[int, int],
+    left_threshold: float,
+    right_threshold: float,
+    calibration_active: bool,
+    calibration_started: float,
+    calibration_message: str,
+    alarm: bool,
+) -> np.ndarray:
+    """Compose the dark-blue dashboard without changing detection decisions."""
+    canvas = np.full((UI_HEIGHT, UI_WIDTH, 3), UI_BG, dtype=np.uint8)
+
+    # Header.
+    cv2.rectangle(canvas, (0, 0), (UI_WIDTH, 78), UI_PANEL, -1)
+    cv2.rectangle(canvas, (0, 76), (UI_WIDTH, 79), UI_BLUE, -1)
+    cv2.circle(canvas, (38, 38), 19, UI_BLUE, -1, cv2.LINE_AA)
+    cv2.circle(canvas, (38, 38), 8, UI_BG, 2, cv2.LINE_AA)
+    cv2.circle(canvas, (38, 38), 3, UI_CYAN, -1, cv2.LINE_AA)
+    ui_text(canvas, "MICROSLEEP PREVENTION", 70, 35, UI_TEXT, 0.68, 2, 470)
+    ui_text(canvas, "AI DRIVER DROWSINESS MONITORING SYSTEM", 70, 58, UI_MUTED, 0.36, 1, 470)
+
+    # Offline processing chip.
+    ui_panel(canvas, 1000, 22, 230, 34, UI_CARD, UI_BORDER)
+    cv2.circle(canvas, (1018, 39), 5, UI_GREEN, -1, cv2.LINE_AA)
+    ui_text(canvas, "LOCAL / OFFLINE PROCESSING", 1032, 44, UI_CYAN, 0.37, 1, 185)
+
+    # Main camera panel.
+    ui_panel(canvas, 24, 96, 840, 584)
+    ui_text(canvas, "LIVE CAMERA PREVIEW", 42, 128, UI_TEXT, 0.52, 1, 390)
+    ui_text(canvas, "FACE MESH TRACKING", 680, 128, UI_CYAN, 0.37, 1, 160)
+    cv2.circle(canvas, (663, 123), 5, UI_GREEN, -1, cv2.LINE_AA)
+
+    preview_x, preview_y = 42, 148
+    preview_w, preview_h = 804, 452
+    preview = fit_camera_frame(camera_frame, preview_w, preview_h)
+    canvas[preview_y:preview_y + preview_h, preview_x:preview_x + preview_w] = preview
+    cv2.rectangle(
+        canvas, (preview_x, preview_y),
+        (preview_x + preview_w, preview_y + preview_h),
+        UI_BORDER, 1
+    )
+
+    # Camera panel footer.
+    ui_text(canvas, "POSITION: EYE LEVEL", 44, 635, UI_MUTED, 0.38, 1, 220)
+    ui_text(canvas, "RECOMMENDED DISTANCE: ABOUT 60-90 CM", 44, 658, UI_MUTED, 0.38, 1, 400)
+    ui_text(canvas, "C  CALIBRATE", 660, 635, UI_CYAN, 0.42, 1, 150)
+    ui_text(canvas, "Q  QUIT", 760, 658, UI_MUTED, 0.38, 1, 90)
+
+    # Status panel.
+    accent, short_status = status_palette(status)
+    ui_panel(canvas, 884, 96, 372, 112)
+    ui_text(canvas, "DETECTION STATUS", 902, 123, UI_MUTED, 0.39, 1, 220)
+    cv2.rectangle(canvas, (902, 140), (1238, 143), UI_BORDER, -1)
+    cv2.rectangle(canvas, (902, 140), (902 + 336, 143), accent, -1)
+    ui_text(canvas, short_status, 902, 180, accent, 0.90, 2, 330)
+    ui_text(canvas, status_hint(status), 902, 197, UI_MUTED, 0.34, 1, 336)
+
+    # EAR metric cards.
+    left_value = f"{left_ear:.3f}" if left_ear is not None else "--"
+    right_value = f"{right_ear:.3f}" if right_ear is not None else "--"
+    ui_metric_card(
+        canvas, 884, 222, 180, 108,
+        "LEFT EYE EAR", left_value,
+        f"Limit: {left_threshold:.2f}", UI_CYAN
+    )
+    ui_metric_card(
+        canvas, 1076, 222, 180, 108,
+        "RIGHT EYE EAR", right_value,
+        f"Limit: {right_threshold:.2f}", UI_BLUE
+    )
+
+    # Closure timer and progress indicator.
+    ui_panel(canvas, 884, 344, 372, 112)
+    ui_text(canvas, "EYE-CLOSURE TIMER", 902, 371, UI_MUTED, 0.39, 1, 250)
+    ui_text(canvas, f"{closed_duration:.1f}s", 902, 416, UI_TEXT, 1.02, 2, 180)
+    ui_text(canvas, f"TRIGGER: {CLOSED_EYE_SECONDS:.1f}s", 1090, 410, UI_CYAN, 0.42, 1, 150)
+    bar_x, bar_y, bar_w, bar_h = 902, 430, 336, 10
+    cv2.rectangle(canvas, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), UI_BG, -1)
+    progress = min(1.0, max(0.0, closed_duration / CLOSED_EYE_SECONDS))
+    if progress > 0:
+        cv2.rectangle(
+            canvas, (bar_x, bar_y),
+            (bar_x + int(bar_w * progress), bar_y + bar_h),
+            UI_RED if alarm else UI_BLUE, -1
+        )
+
+    # System connection panel.
+    ui_panel(canvas, 884, 470, 372, 96)
+    ui_text(canvas, "SYSTEM CONNECTIONS", 902, 497, UI_MUTED, 0.39, 1, 250)
+    cv2.circle(canvas, (908, 526), 5, UI_GREEN, -1, cv2.LINE_AA)
+    ui_text(canvas, "WEBCAM CONNECTED", 922, 531, UI_GREEN, 0.43, 1, 150)
+    arduino_color = UI_GREEN if arduino_connected else UI_AMBER
+    arduino_label = "ARDUINO CONNECTED" if arduino_connected else "ARDUINO OFFLINE"
+    cv2.circle(canvas, (1090, 526), 5, arduino_color, -1, cv2.LINE_AA)
+    ui_text(canvas, arduino_label, 1104, 531, arduino_color, 0.40, 1, 140)
+    cam_w, cam_h = camera_resolution
+    ui_text(canvas, f"CAMERA  {cam_w} x {cam_h}     FPS  {camera_fps:.1f}",
+            902, 553, UI_MUTED, 0.38, 1, 330)
+
+    # Calibration / quick guide panel.
+    ui_panel(canvas, 884, 580, 372, 100)
+    ui_text(canvas, "CALIBRATION", 902, 607, UI_MUTED, 0.39, 1, 160)
+    if calibration_active:
+        progress = min(1.0, max(0.0, (time.monotonic() - calibration_started) / CALIBRATION_SECONDS))
+        calibration_line = "CALIBRATING - KEEP BOTH EYES OPEN"
+        cv2.rectangle(canvas, (902, 620), (1238, 627), UI_BG, -1)
+        cv2.rectangle(canvas, (902, 620), (902 + int(336 * progress), 627), UI_BLUE, -1)
+        ui_text(canvas, calibration_line, 902, 649, UI_CYAN, 0.37, 1, 336)
+    else:
+        ui_text(canvas, calibration_message, 902, 638, UI_CYAN, 0.36, 1, 336)
+        ui_text(canvas, "Press C to recalibrate with eyes open", 902, 660, UI_MUTED, 0.35, 1, 336)
+
+    # Footer.
+    cv2.rectangle(canvas, (0, 692), (UI_WIDTH, UI_HEIGHT), UI_PANEL, -1)
+    ui_text(canvas, "OFFLINE COMPUTER VISION  |  MEDIAPIPE FACE MESH  |  ARDUINO SERIAL 9600 BAUD",
+            25, 711, UI_MUTED, 0.36, 1, 930)
+    ui_text(canvas, "DARK BLUE INTERFACE", 1080, 711, UI_CYAN, 0.36, 1, 175)
+
+    return canvas
+
+
 # --------------------------------- MAIN ------------------------------------ #
 
 def main() -> int:
@@ -270,15 +523,18 @@ def main() -> int:
     calibration_started = 0.0
     calibration_left: list[float] = []
     calibration_right: list[float] = []
-    calibration_message = "Press C to calibrate with eyes open"
+    calibration_message = "Default threshold active; calibration recommended"
 
     fps_counter = 0
     fps_started = time.monotonic()
     displayed_fps = 0.0
 
+    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(WINDOW_NAME, UI_WIDTH, UI_HEIGHT)
+
     log("[OK] Using MediaPipe Face Mesh AI")
-    log("[INFO] Press C in the camera window with eyes open to calibrate.")
-    log("[INFO] Press Q in the camera window to quit.")
+    log("[INFO] Press C in the dashboard window with eyes open to calibrate.")
+    log("[INFO] Press Q in the dashboard window to quit.")
 
     try:
         send_arduino_state(arduino, False, serial_state, force=True)
@@ -426,39 +682,24 @@ def main() -> int:
                 fps_counter = 0
                 fps_started = now
 
-            # Dashboard overlay.
-            cv2.rectangle(frame, (0, 0), (width, 155), (20, 25, 32), -1)
-            draw_text(frame, "MICROSLEEP PREVENTION DASHBOARD", (20, 32), (255, 255, 255), 0.72, 2)
-            draw_text(frame, status, (20, 76), status_color, 0.82, 2)
+            dashboard = render_dashboard(
+                camera_frame=frame,
+                status=status,
+                left_ear=avg_left,
+                right_ear=avg_right,
+                closed_duration=closed_duration,
+                arduino_connected=(arduino is not None and arduino.is_open),
+                camera_fps=displayed_fps,
+                camera_resolution=(width, height),
+                left_threshold=left_threshold,
+                right_threshold=right_threshold,
+                calibration_active=calibration_active,
+                calibration_started=calibration_started,
+                calibration_message=calibration_message,
+                alarm=alarm,
+            )
 
-            left_text = f"LEFT EAR: {avg_left:.2f}" if avg_left is not None else "LEFT EAR: --"
-            right_text = f"RIGHT EAR: {avg_right:.2f}" if avg_right is not None else "RIGHT EAR: --"
-            draw_text(frame, left_text, (20, 112), (255, 230, 0), 0.58, 2)
-            draw_text(frame, right_text, (235, 112), (255, 230, 0), 0.58, 2)
-
-            if closed_since is not None:
-                timer_text = f"CLOSURE: {closed_duration:.1f}s / {CLOSED_EYE_SECONDS:.1f}s"
-            else:
-                timer_text = f"CLOSURE: 0.0s / {CLOSED_EYE_SECONDS:.1f}s"
-            draw_text(frame, timer_text, (20, 143), (235, 235, 235), 0.52, 1)
-
-            if arduino is None:
-                connection_text = "ARDUINO: NOT CONNECTED"
-                connection_color = (0, 180, 255)
-            else:
-                connection_text = "ARDUINO: CONNECTED"
-                connection_color = (0, 220, 0)
-            draw_text(frame, connection_text, (width - 330, 32), connection_color, 0.52, 2)
-            draw_text(frame, f"CAM: {width}x{height}  FPS: {displayed_fps:.1f}",
-                      (width - 330, 61), (220, 220, 220), 0.48, 1)
-            draw_text(frame, f"EAR LIMIT L/R: {left_threshold:.2f}/{right_threshold:.2f}",
-                      (width - 330, 88), (220, 220, 220), 0.45, 1)
-            draw_text(frame, "C: CALIBRATE (EYES OPEN)   Q: QUIT", (20, height - 18),
-                      (255, 255, 255), 0.48, 1)
-
-            # Keep the calibration note in the console and display it briefly in
-            # the footer area when it changes; avoid covering the live status.
-            cv2.imshow(WINDOW_NAME, frame)
+            cv2.imshow(WINDOW_NAME, dashboard)
 
             key = cv2.waitKey(1) & 0xFF
             if key == ord("q"):
